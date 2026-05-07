@@ -1,0 +1,39 @@
+# EasyEAT — Python dependencies
+# Python 3.10+
+#
+# ── PyTorch (MUST be installed BEFORE nnunetv2) ──────────────────────────────
+#
+#   The correct PyTorch wheel depends on your hardware.
+#   The launch scripts (launch.command / launch.bat) handle this automatically.
+#   If installing manually, choose ONE of:
+#
+#   NVIDIA GPU (CUDA 12.1):
+#     pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+#
+#   NVIDIA GPU (CUDA 11.8):
+#     pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
+#
+#   Apple Silicon Mac (MPS) or Intel Mac (CPU):
+#     pip install torch torchvision
+#
+#   CPU only (Windows/Linux without GPU):
+#     pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+#
+# ── GUI ──────────────────────────────────────────────────────────────────────
+PyQt6>=6.4.0
+
+# ── Medical imaging ──────────────────────────────────────────────────────────
+SimpleITK>=2.2.0
+pydicom>=2.4.0
+
+# ── Numerical ────────────────────────────────────────────────────────────────
+numpy>=1.24.0
+scipy>=1.10.0
+
+# ── 3D visualisation (MPR viewer) ────────────────────────────────────────────
+vtk>=9.2.0
+
+# ── nnUNet v2 (install after PyTorch) ────────────────────────────────────────
+# nnunetv2 also pulls in: batchgenerators, batchgeneratorsv2,
+# acvl_utils, dynamic_network_architectures, tqdm, yacs, scikit-image
+nnunetv2
