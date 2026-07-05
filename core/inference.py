@@ -1,15 +1,26 @@
 """
 nnUNet v2 inference integration.
 
-Calls nnUNetv2_predict as a subprocess, sets the required environment variables,
-and streams stdout/stderr live to the GUI log.
+Calls nnUNetPredictor directly (in-process, via the same Python API that
+nnUNetv2_predict itself wraps) instead of spawning nnUNetv2_predict as a
+subprocess. This removes the PATH/executable-resolution problem entirely
+("nnUNetv2_predict could not be launched") since no external executable is
+looked up.
+
+All parameters mirror nnUNetv2_predict's own CLI defaults exactly so the
+produced segmentation is unaffected by this change:
+  tile_step_size=0.5, use_gaussian=True, use_mirroring=True,
+  perform_everything_on_device=True (nnUNetPredictor itself downgrades this
+  to False for non-CUDA devices), checkpoint_name='checkpoint_final.pth',
+  num_processes_preprocessing/export=3 (overridable via the nnUNet_npp /
+  nnUNet_nps env vars, same as the CLI).
 """
 
 from __future__ import annotations
 
+import contextlib
+import multiprocessing
 import os
-import subprocess
-import sys
 from typing import Callable, Dict, Optional
 
 
@@ -21,23 +32,25 @@ def run_nnunet_inference(
     progress_fn: Optional[Callable[[float], None]] = None,
 ) -> None:
     """
-    Execute nnUNetv2_predict with the supplied configuration.
+    Run nnUNet v2 inference via the Python API.
 
     Args:
         input_dir:    Folder containing *_0000.nrrd … *_0003.nrrd files.
         output_dir:   Destination folder for the predicted segmentation.
         model_config: Dict with keys:
                         dataset_id          – e.g. "001"
+                        _dataset_name       – e.g. "Dataset001_EAT"
+                        _trainer_dir        – e.g. "nnUNetTrainer__nnUNetPlans__3d_fullres"
                         configuration       – e.g. "3d_fullres"
-                        fold                – e.g. "0" or "all"
+                        fold                – e.g. "0" or "0 1 2 3 4" or "all"
                         nnunet_results      – path to nnUNet_results folder
                         nnunet_raw          – (optional) path, defaults to <results>/raw
                         nnunet_preprocessed – (optional) path, defaults to <results>/preprocessed
         log_fn:       Callable that receives log strings (called per output line).
-        progress_fn:  Callable(float 0–1) called when a progress percentage is parsed.
+        progress_fn:  Callable(float 0–1) called once at start and once on completion.
 
     Raises:
-        RuntimeError: If nnUNetv2_predict exits with a non-zero return code.
+        RuntimeError: If inference fails.
     """
 
     def _log(msg: str) -> None:
@@ -49,14 +62,18 @@ def run_nnunet_inference(
     os.makedirs(output_dir, exist_ok=True)
 
     # -- Resolve config values -------------------------------------------------
-    dataset_id    = model_config.get("dataset_id", "001")
-    configuration = model_config.get("configuration", "3d_fullres")
-    fold          = model_config.get("fold", "0")
     results_root  = model_config.get("nnunet_results", "")
+    dataset_name  = model_config.get("_dataset_name", "")
+    trainer_dir   = model_config.get("_trainer_dir", "")
 
     if not results_root:
         raise ValueError(
             "model_config['nnunet_results'] must be set to the nnUNet_results directory."
+        )
+    if not dataset_name or not trainer_dir:
+        raise ValueError(
+            "model_config must include '_dataset_name' and '_trainer_dir' "
+            "(as produced by core.model_detection.find_model / list_models)."
         )
 
     nnunet_raw          = model_config.get("nnunet_raw",
@@ -65,77 +82,87 @@ def run_nnunet_inference(
                                            os.path.join(results_root, "preprocessed"))
 
     # nnUNet v2 imports paths.py at startup which reads these env vars. The
-    # variables must point to existing directories even though nnUNetv2_predict
+    # variables must point to existing directories even though inference
     # never reads files from them — only nnUNet_results is actually used.
     os.makedirs(nnunet_raw, exist_ok=True)
     os.makedirs(nnunet_preprocessed, exist_ok=True)
 
+    os.environ["nnUNet_results"]      = results_root
+    os.environ["nnUNet_raw"]          = nnunet_raw
+    os.environ["nnUNet_preprocessed"] = nnunet_preprocessed
+
+    import torch
+    from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
+
     # -- Auto-detect best compute device --------------------------------------
-    device = model_config.get("device") or _detect_device()
+    device_str = model_config.get("device") or _detect_device()
+    device = torch.device(device_str)
 
-    # -- Build command ---------------------------------------------------------
-    cmd = _build_command(
-        input_dir, output_dir, dataset_id, configuration, fold, device
-    )
+    # Mirrors nnUNetv2_predict's own per-device thread tuning. Guarded with
+    # try/except because set_num_interop_threads may only be called once per
+    # process — a second pipeline run in the same GUI session must not crash.
+    try:
+        if device_str == "cpu":
+            torch.set_num_threads(multiprocessing.cpu_count())
+        elif device_str == "cuda":
+            torch.set_num_threads(1)
+            torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
 
-    # -- Environment -----------------------------------------------------------
-    env = os.environ.copy()
-    env["nnUNet_results"]      = results_root
-    env["nnUNet_raw"]          = nnunet_raw
-    env["nnUNet_preprocessed"] = nnunet_preprocessed
+    model_training_output_dir = os.path.join(results_root, dataset_name, trainer_dir)
+    use_folds = _parse_folds(model_config.get("fold", ""))
 
-    _log(f"[Inference] Device:  {device.upper()}")
-    _log(f"[Inference] Command: {' '.join(cmd)}")
-    _log(f"[Inference] nnUNet_results: {results_root}")
+    # nnUNetv2_predict defaults (see predict_entry_point in
+    # nnunetv2.inference.predict_from_raw_data)
+    num_processes_preprocessing = _env_int("nnUNet_npp", 3)
+    num_processes_segmentation_export = _env_int("nnUNet_nps", 3)
+
+    _log(f"[Inference] Device: {device_str.upper()}")
+    _log(f"[Inference] Model: {dataset_name} / {trainer_dir}")
+    _log(f"[Inference] Folds: {use_folds}")
     _log(f"[Inference] Input:  {input_dir}")
     _log(f"[Inference] Output: {output_dir}")
 
-    # -- Launch process --------------------------------------------------------
-    # CREATE_NO_WINDOW suppresses the console window that would otherwise flash
-    # open on Windows when a subprocess is spawned from a GUI application.
-    extra = {}
-    if sys.platform == "win32":
-        extra["creationflags"] = subprocess.CREATE_NO_WINDOW
+    if progress_fn:
+        progress_fn(0.0)
 
+    forwarder = _LineForwarder(_log)
     try:
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,      # merge stderr into stdout
-            text=True,
-            encoding="utf-8",
-            errors="replace",              # never crash on non-UTF-8 console output
-            env=env,
-            bufsize=1,
-            **extra,
+        predictor = nnUNetPredictor(
+            tile_step_size=0.5,
+            use_gaussian=True,
+            use_mirroring=True,
+            perform_everything_on_device=True,
+            device=device,
+            verbose=False,
+            verbose_preprocessing=False,
+            allow_tqdm=False,
         )
-    except FileNotFoundError:
-        raise RuntimeError(
-            "nnUNetv2_predict could not be launched.\n\n"
-            f"Interpreter: {sys.executable}\n"
-            "Run the launcher script (launch.command / launch.bat) to install dependencies."
-        )
+        with contextlib.redirect_stdout(forwarder), contextlib.redirect_stderr(forwarder):
+            predictor.initialize_from_trained_model_folder(
+                model_training_output_dir,
+                use_folds,
+                checkpoint_name="checkpoint_final.pth",
+            )
+            predictor.predict_from_files(
+                input_dir,
+                output_dir,
+                save_probabilities=False,
+                overwrite=True,
+                num_processes_preprocessing=num_processes_preprocessing,
+                num_processes_segmentation_export=num_processes_segmentation_export,
+                folder_with_segs_from_prev_stage=None,
+                num_parts=1,
+                part_id=0,
+            )
+    except Exception as exc:
+        raise RuntimeError(f"nnUNet inference failed: {exc}") from exc
+    finally:
+        forwarder.flush()
 
-    # -- Stream output ---------------------------------------------------------
-    for line in process.stdout:
-        line = line.rstrip("\n\r")
-        if not line:
-            continue
-        _log(line)
-
-        # Parse progress percentage if present (nnUNet prints "XX%")
-        if progress_fn:
-            pct = _parse_progress(line)
-            if pct is not None:
-                progress_fn(pct / 100.0)
-
-    process.wait()
-
-    if process.returncode != 0:
-        raise RuntimeError(
-            f"nnUNetv2_predict exited with code {process.returncode}.\n"
-            "Check the log above for details."
-        )
+    if progress_fn:
+        progress_fn(1.0)
 
     _log("[Inference] Inference completed successfully.")
 
@@ -144,79 +171,65 @@ def run_nnunet_inference(
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _resolve_nnunet_executable() -> str:
+class _LineForwarder:
     """
-    Locate nnUNetv2_predict relative to the running Python interpreter.
+    File-like object that forwards completed lines to a log callback.
 
-    When the app is launched via a GUI (double-click) or from an IDE, the
-    virtual-environment bin/ directory is not on PATH, so a bare
-    'nnUNetv2_predict' call fails with FileNotFoundError even though the
-    package is installed. Resolving via sys.executable always finds the right
-    script regardless of how the app was started.
+    While stdout/stderr are redirected here, invoking log_fn with sys.stdout
+    still pointing at this same forwarder would recurse infinitely if log_fn
+    (or anything it calls) writes to stdout/stderr itself. So the real
+    streams are restored for the duration of each callback.
     """
-    import shutil
 
-    exe_name = "nnUNetv2_predict.exe" if sys.platform == "win32" else "nnUNetv2_predict"
+    def __init__(self, log_fn: Callable[[str], None]) -> None:
+        self._log_fn = log_fn
+        self._buf = ""
 
-    # 1. Same directory as the current Python interpreter (venv/bin or venv/Scripts)
-    candidate = os.path.join(os.path.dirname(sys.executable), exe_name)
-    if os.path.isfile(candidate):
-        return candidate
+    def _emit(self, line: str) -> None:
+        import sys
+        old_out, old_err = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
+        try:
+            self._log_fn(line)
+        finally:
+            sys.stdout, sys.stderr = old_out, old_err
 
-    # 2. Anywhere on PATH (works when running from a terminal with the venv active)
-    found = shutil.which(exe_name)
-    if found:
-        return found
+    def write(self, s: str) -> int:
+        self._buf += s
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            line = line.rstrip("\r")
+            if line:
+                self._emit(line)
+        return len(s)
 
-    raise RuntimeError(
-        "nnUNetv2_predict not found.\n\n"
-        "Make sure nnUNet v2 is installed in the same environment as the app:\n"
-        f"  {sys.executable} -m pip install nnunetv2"
-    )
+    def flush(self) -> None:
+        remainder = self._buf.strip("\r\n")
+        if remainder:
+            self._emit(remainder)
+        self._buf = ""
 
 
-def _build_command(
-    input_dir: str,
-    output_dir: str,
-    dataset_id: str,
-    configuration: str,
-    fold: str,
-    device: str = "cpu",
-) -> list[str]:
+def _parse_folds(fold: str) -> tuple:
     """
-    Build the nnUNetv2_predict command list.
+    Parse the app's fold string into the tuple format nnUNetPredictor expects.
 
-    fold:   omitted entirely → nnUNet defaults to folds (0,1,2,3,4) and ensembles
-            "all"           → -f all  (only when a fold_all/ checkpoint exists)
-            "0"             → -f 0   (single specific fold)
-    device: "cuda" → flag omitted  (nnUNet default; works on all platforms)
-            "mps"  → -device mps   (Apple Silicon only)
-            "cpu"  → -device cpu
+    ""              → (0, 1, 2, 3, 4)   (nnUNetv2_predict CLI default)
+    "all"           → ("all",)
+    "0 1 2 3 4"     → (0, 1, 2, 3, 4)
+    "2"             → (2,)
     """
-    executable = _resolve_nnunet_executable()
+    fold_str = fold.strip() if fold else ""
+    if not fold_str:
+        return (0, 1, 2, 3, 4)
+    return tuple(f if f == "all" else int(f) for f in fold_str.split())
 
-    cmd = [
-        executable,
-        "-i", input_dir,
-        "-o", output_dir,
-        "-d", dataset_id,
-        "-c", configuration,
-    ]
 
-    # Only pass -f when a specific fold or fold_all is requested.
-    # Omitting -f lets nnUNet use its built-in default (all folds 0-4).
-    fold_str = (fold.strip() if fold else "")
-    if fold_str and fold_str != "0 1 2 3 4":
-        cmd += ["-f", *fold_str.split()]
-
-    # Only pass -device for non-default devices.
-    # cuda is nnUNet's default — passing it explicitly is fine but redundant.
-    # mps must be explicit (Mac only). cpu must be explicit (no GPU).
-    # Omitting on cuda avoids passing an Apple-only flag on Windows.
-    if device in ("mps", "cpu"):
-        cmd += ["-device", device]
-
-    return cmd
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ[name])
+    except (KeyError, ValueError):
+        return default
 
 
 def _detect_device() -> str:
@@ -226,18 +239,3 @@ def _detect_device() -> str:
         return get_best_device()
     except Exception:
         return "cpu"
-
-
-def _parse_progress(line: str) -> Optional[float]:
-    """
-    Try to extract a numeric progress percentage from a log line.
-    nnUNet typically prints lines like: 'predict_from_folder... 45%'
-    """
-    import re
-    match = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
-    if match:
-        try:
-            return float(match.group(1))
-        except ValueError:
-            pass
-    return None

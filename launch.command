@@ -1,62 +1,86 @@
 #!/bin/bash
 # EasyEAT launcher for macOS
-# Double-click this file to set up (first run only) and start the app.
+# Double-click to start the app.
 #
-# PyTorch selection:
-#   Apple Silicon (M1/M2/M3/M4) → standard wheel, uses MPS (Apple GPU)
-#   Intel Mac                   → standard wheel, uses CPU
+# This script does NOT install anything. It only looks for a Python
+# interpreter that already has 'torch' and 'nnunetv2' available, in this
+# order:
+#   1. ./.venv (created by `uv sync` — see README)
+#   2. whatever 'python3' / 'python' is active on PATH (conda env activated
+#      in this same terminal session, or a global install)
+#
+# If neither works, it prints the documented installation paths and exits.
+# See README.md, section "Installation", for full setup instructions.
 
-set -e
 cd "$(dirname "$0")"
 
-VENV_DIR=".venv"
-PYTHON="$VENV_DIR/bin/python"
-PIP="$VENV_DIR/bin/pip"
+check_env() {
+    "$1" -c "import torch, nnunetv2" >/dev/null 2>&1
+}
 
-# ── First-run setup ──────────────────────────────────────────────────────────
-if [ ! -f "$PYTHON" ]; then
-    echo "=============================================="
-    echo "  EasyEAT — First-run setup"
-    echo "=============================================="
+print_setup_help() {
+    cat <<'EOF'
 
-    # Require Python 3.10+
-    if ! python3 -c "import sys; assert sys.version_info >= (3,10)" 2>/dev/null; then
-        echo ""
-        echo "  ERROR: Python 3.10 or newer is required."
-        echo "  Download from https://www.python.org/downloads/"
-        read -p "  Press Enter to exit..."
-        exit 1
-    fi
+==============================================
+  EasyEAT — no working Python environment found
+==============================================
 
-    echo "  Creating virtual environment..."
-    python3 -m venv "$VENV_DIR"
+EasyEAT needs an environment where both 'torch' and 'nnunetv2' are
+installed. Set one up using ONE of the paths documented in README.md:
 
-    echo "  Upgrading pip..."
-    "$PIP" install --upgrade pip --quiet
+  (a) conda:
+        conda create -n easyeat python=3.11
+        conda activate easyeat
+        # install torch for your hardware — see README step 1
+        pip install -e .
 
-    # ── PyTorch ──────────────────────────────────────────────────────────────
-    ARCH=$(uname -m)
-    if [ "$ARCH" = "arm64" ]; then
-        echo "  Detected: Apple Silicon (MPS acceleration will be used)"
-    else
-        echo "  Detected: Intel Mac (CPU inference)"
-    fi
-    # Same wheel for both — MPS support is included automatically on arm64
-    echo "  Installing PyTorch..."
-    "$PIP" install torch torchvision --quiet
+  (b) global Python:
+        # install torch for your hardware — see README step 1
+        pip install -e .
 
-    # ── Other dependencies ────────────────────────────────────────────────────
-    echo "  Installing dependencies..."
-    "$PIP" install PyQt6 SimpleITK pydicom numpy scipy vtk --quiet
+  (c) uv (recommended, reproducible):
+        # install torch for your hardware into the venv — see README step 1
+        uv sync
 
-    echo "  Installing nnUNet v2 (this takes a few minutes)..."
-    "$PIP" install nnunetv2 --quiet
+Then run this launcher again from a terminal in which that environment
+is active (conda/global), or simply re-run it (uv creates ./.venv).
 
-    echo ""
-    echo "  Setup complete."
-    echo "=============================================="
+Full instructions: README.md
+==============================================
+EOF
+}
+
+PYTHON=""
+
+# 1. Project-local venv created by `uv sync`
+if [ -x ".venv/bin/python" ] && check_env ".venv/bin/python"; then
+    PYTHON=".venv/bin/python"
 fi
 
-# ── Launch ───────────────────────────────────────────────────────────────────
-echo "Starting EasyEAT..."
+# 2. Whatever interpreter is active on PATH (conda env or global install)
+if [ -z "$PYTHON" ]; then
+    for candidate in python3 python; do
+        if command -v "$candidate" &>/dev/null && check_env "$candidate"; then
+            PYTHON="$(command -v "$candidate")"
+            break
+        fi
+    done
+fi
+
+if [ -z "$PYTHON" ]; then
+    print_setup_help
+    read -p "Press Enter to exit..."
+    exit 1
+fi
+
+echo "Starting EasyEAT using: $PYTHON"
 "$PYTHON" main.py
+STATUS=$?
+
+if [ $STATUS -ne 0 ]; then
+    echo ""
+    echo "  Application exited with an error (code $STATUS)."
+    read -p "  Press Enter to exit..."
+fi
+
+exit $STATUS

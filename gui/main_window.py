@@ -15,9 +15,10 @@ Layout
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QFileSystemWatcher, QTimer
 from PyQt6.QtGui import QFont, QPalette, QColor
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget,
@@ -32,6 +33,9 @@ from PyQt6.QtWidgets import (
 from utils.threading import PipelineWorker
 from utils.logger import get_emitter, log
 from core.model_detection import find_model, list_models
+from core.device_utils import get_best_device, device_display_name
+from core.volume_calc import compute_eat_metrics, write_scientific_report
+from gui.phase_assignment_dialog import DixonPhaseAssignmentDialog
 from slicer_integration import (
     find_slicer_executable,
     load_config,
@@ -47,6 +51,28 @@ from slicer_integration import (
 # the app is run from any working directory or bundled with PyInstaller).
 _APP_ROOT   = Path(__file__).resolve().parent.parent
 _MODELS_DIR = _APP_ROOT / "models"
+
+
+def _find_current_segmentation_file(seg_dir: str) -> str:
+    """
+    Return the segmentation file to track in *seg_dir*.
+
+    There is normally exactly one, but 3D Slicer's default Save behaviour
+    can end up writing a differently-named file instead of overwriting the
+    original in place (depending on Slicer version / what the user clicks in
+    its Save dialog). Picking the most recently modified match means a
+    Slicer save is still picked up as the current result even then, instead
+    of silently being ignored because it doesn't match the exact original
+    filename.
+    """
+    import glob as _glob
+    hits = (
+        _glob.glob(os.path.join(seg_dir, "*.nrrd")) or
+        _glob.glob(os.path.join(seg_dir, "*.nii.gz"))
+    )
+    if not hits:
+        return ""
+    return max(hits, key=os.path.getmtime)
 
 
 # ---------------------------------------------------------------------------
@@ -268,6 +294,26 @@ class MainWindow(QMainWindow):
         self._seg_path:   str = ""   # path to the actual segmentation file
         self._worker: PipelineWorker | None = None
 
+        # Manual Dixon phase assignment — all scoped to the current case only.
+        # _case_generation guards against any stale background result from a
+        # previous case being applied after the case has since changed.
+        self._case_generation: int = 0
+        self._case_series: list | None = None       # cached SeriesInfo list
+        self._thumbnail_cache: dict = {}             # series_uid -> QImage
+        self._manual_phase_assignment: dict | None = None
+
+        # Live segmentation-file watching (auto-refresh after editing in 3D
+        # Slicer). self._current_metrics is the single shared source both the
+        # volume label AND the Scientific Report read from — never a separate
+        # re-read at report time, so both are always in sync.
+        self._current_metrics: dict | None = None
+        self._seg_watcher = QFileSystemWatcher(self)
+        self._seg_watcher.fileChanged.connect(self._on_seg_file_changed)
+        self._seg_watcher.directoryChanged.connect(self._on_seg_dir_changed)
+        self._seg_stability_path: str = ""
+        self._seg_stability_last_sample: tuple | None = None
+        self._seg_stability_attempts: int = 0
+
         # Auto-detect model from the bundled models/ folder
         self._available_models: list[dict] = list_models(str(_MODELS_DIR))
         self._active_model_idx: int = 0
@@ -285,6 +331,10 @@ class MainWindow(QMainWindow):
         # Show model status after UI is up
         self._refresh_model_status()
 
+        # Report the auto-detected compute device once, up front (CUDA > MPS > CPU)
+        device = get_best_device()
+        log(f"[Device] Using: {device_display_name(device)}")
+
     # ------------------------------------------------------------------
     # UI construction
     # ------------------------------------------------------------------
@@ -298,9 +348,12 @@ class MainWindow(QMainWindow):
         root_layout.setSpacing(8)
 
         # ── Title bar ─────────────────────────────────────────────────
-        title = QLabel("EasyEAT")
+        title = QLabel(
+            f'<span style="color:{_ACCENT};">Easy</span>'
+            f'<span style="color:#DAA500;">EAT</span>'
+        )
+        title.setTextFormat(Qt.TextFormat.RichText)
         title.setFont(QFont("Helvetica Neue", 22, QFont.Weight.Bold))
-        title.setStyleSheet(f"color:{_ACCENT};")
         subtitle = QLabel("3D Dixon CMR  ·  Ventricular Epicardial Adipose Tissue Analyzer")
         subtitle.setStyleSheet(f"color:{_SUBTEXT}; font-size:12px;")
 
@@ -381,6 +434,21 @@ class MainWindow(QMainWindow):
         self._lbl_path.setStyleSheet(f"color:{_SUBTEXT}; font-size:11px;")
         path_lay.addWidget(self._lbl_path)
         lay.addWidget(path_box)
+
+        # Manual Dixon phase assignment (overrides auto-detection for this case)
+        phase_box = QGroupBox("Dixon Phases")
+        phase_box.setStyleSheet(self._groupbox_style())
+        phase_lay = QVBoxLayout(phase_box)
+        self._btn_assign_phases = QPushButton("Assign Phases")
+        _style_button(self._btn_assign_phases)
+        self._btn_assign_phases.setEnabled(False)
+        self._btn_assign_phases.clicked.connect(self._open_phase_assignment)
+        phase_lay.addWidget(self._btn_assign_phases)
+        self._lbl_phase_status = QLabel("Auto-detect phases")
+        self._lbl_phase_status.setWordWrap(True)
+        self._lbl_phase_status.setStyleSheet(f"color:{_SUBTEXT}; font-size:11px;")
+        phase_lay.addWidget(self._lbl_phase_status)
+        lay.addWidget(phase_box)
 
         # Work-dir output
         wdir_box = QGroupBox("Output / Work Directory")
@@ -623,6 +691,34 @@ class MainWindow(QMainWindow):
         self._lbl_path.setText(path)
         self._lbl_path.setStyleSheet(f"color:{_TEXT}; font-size:11px;")
 
+        # New case selected: nothing from the previous case may carry over.
+        # A stale manual assignment, series list, or thumbnail here would
+        # silently map the wrong series to a phase in the new case — so all
+        # three are fully cleared, and the generation token is bumped as a
+        # defense-in-depth guard against any late-arriving background result
+        # from the previous case's dialog.
+        self._case_generation += 1
+        self._case_series = None
+        self._thumbnail_cache = {}
+        self._manual_phase_assignment = None
+        self._btn_assign_phases.setEnabled(True)
+        self._refresh_phase_status()
+
+        # Same principle for the segmentation-file watcher: a lingering watch
+        # on the previous case's file would otherwise silently feed a Slicer
+        # edit made to Case A into Case B's now-current display, once Case B
+        # is selected. Stop watching and drop the stale result entirely.
+        watched = self._seg_watcher.files() + self._seg_watcher.directories()
+        if watched:
+            self._seg_watcher.removePaths(watched)
+        self._seg_dir = ""
+        self._seg_path = ""
+        self._current_metrics = None
+        self._lbl_volume.setText("—")
+        self._lbl_volume.setStyleSheet(f"color:{_SUCCESS};")
+        self._btn_inspect.setEnabled(False)
+        self._btn_report.setEnabled(False)
+
         # Default work dir to case folder if not yet set
         if not self._work_dir:
             self._work_dir = os.path.join(path, "easyeat_output")
@@ -686,6 +782,48 @@ class MainWindow(QMainWindow):
             )
             self._lbl_model_status.setStyleSheet(f"color:{_SUCCESS}; font-size:11px;")
 
+    def _open_phase_assignment(self) -> None:
+        """Open the manual Dixon phase assignment dialog for the current case."""
+        if not self._case_path:
+            QMessageBox.warning(self, "No Case Selected", "Please select a case folder first.")
+            return
+
+        generation = self._case_generation
+        dlg = DixonPhaseAssignmentDialog(
+            case_path=self._case_path,
+            cached_series=self._case_series,
+            thumbnail_cache=self._thumbnail_cache,
+            initial_assignment=self._manual_phase_assignment,
+            parent=self,
+        )
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+
+        # The dialog is modal, so a case switch can't happen while it's open —
+        # this check is a defense-in-depth guard in case that ever changes.
+        if generation != self._case_generation:
+            return
+
+        if dlg.discovered_series():
+            self._case_series = dlg.discovered_series()
+        if accepted:
+            self._manual_phase_assignment = dlg.result_mapping()
+            log(
+                f"[UI] Manual phase assignment set for case: "
+                f"{Path(self._case_path).name} ({len(self._manual_phase_assignment)}/4 phases)"
+            )
+        self._refresh_phase_status()
+
+    def _refresh_phase_status(self) -> None:
+        """Update the phase-assignment status label in the left panel."""
+        if self._manual_phase_assignment:
+            self._lbl_phase_status.setText(
+                f"✓  Manual assignment ({len(self._manual_phase_assignment)}/4)"
+            )
+            self._lbl_phase_status.setStyleSheet(f"color:{_SUCCESS}; font-size:11px;")
+        else:
+            self._lbl_phase_status.setText("Auto-detect phases")
+            self._lbl_phase_status.setStyleSheet(f"color:{_SUBTEXT}; font-size:11px;")
+
     def _run_pipeline(self) -> None:
         if not self._case_path:
             QMessageBox.warning(self, "No Case Selected", "Please select a case folder first.")
@@ -720,6 +858,7 @@ class MainWindow(QMainWindow):
             case_path=self._case_path,
             work_dir=self._work_dir,
             model_config=self._model_config,
+            phase_assignment=self._manual_phase_assignment,
             parent=self,
         )
         self._worker.progress.connect(self._progress.setValue)
@@ -743,16 +882,17 @@ class MainWindow(QMainWindow):
 
     def _on_pipeline_done(self, volume_ml: float, seg_dir: str) -> None:
         self._seg_dir = seg_dir
+        self._seg_path = _find_current_segmentation_file(seg_dir)
 
-        # Locate the actual segmentation file for the report
-        import glob as _glob
-        seg_files = (
-            _glob.glob(os.path.join(seg_dir, "*.nrrd")) or
-            _glob.glob(os.path.join(seg_dir, "*.nii.gz"))
-        )
-        self._seg_path = seg_files[0] if seg_files else ""
+        # Populate self._current_metrics via the exact same function used for
+        # every later re-read (see _recompute_and_display) rather than trusting
+        # volume_ml as a separate value — one single source of truth for the
+        # displayed volume and the report, from the very first result onward.
+        if self._seg_path:
+            self._recompute_and_display(self._seg_path)
+            self._watch_segmentation_file(self._seg_path)
+            self._watch_segmentation_dir(seg_dir)
 
-        self._lbl_volume.setText(f"{volume_ml:.3f}")
         self._btn_run.setEnabled(True)
         self._btn_stop.setEnabled(False)
         self._btn_inspect.setEnabled(True)
@@ -854,6 +994,149 @@ class MainWindow(QMainWindow):
             "This will be used for all future sessions."
         )
 
+    # ------------------------------------------------------------------
+    # Live segmentation-file watching (auto-refresh after Slicer edits)
+    # ------------------------------------------------------------------
+
+    def _watch_segmentation_file(self, path: str) -> None:
+        """(Re)point the file watcher at the current case's segmentation file."""
+        if self._seg_watcher.files():
+            self._seg_watcher.removePaths(self._seg_watcher.files())
+        if path and os.path.isfile(path):
+            self._seg_watcher.addPath(path)
+
+    def _watch_segmentation_dir(self, seg_dir: str) -> None:
+        """
+        Additionally watch the segmentation directory itself.
+
+        A per-file watch alone misses the case where Slicer writes a
+        differently-named file instead of overwriting the original in place
+        (see _find_current_segmentation_file) — watching the directory
+        catches that new file appearing at all, which a watch on the exact
+        old path never would.
+        """
+        if self._seg_watcher.directories():
+            self._seg_watcher.removePaths(self._seg_watcher.directories())
+        if seg_dir and os.path.isdir(seg_dir):
+            self._seg_watcher.addPath(seg_dir)
+
+    def _on_seg_dir_changed(self, dir_path: str) -> None:
+        """
+        Fired when a file is added/removed/renamed inside the segmentation
+        directory (e.g. Slicer saving under a different filename than the
+        one originally loaded). Re-resolves which file is now "the" current
+        segmentation and switches the per-file watch to it if it changed.
+        """
+        if dir_path not in self._seg_watcher.directories() and os.path.isdir(dir_path):
+            self._seg_watcher.addPath(dir_path)
+
+        current = _find_current_segmentation_file(dir_path)
+        if not current:
+            return
+
+        if current != self._seg_path:
+            log(f"[Slicer] New segmentation file detected: {os.path.basename(current)}")
+            self._seg_path = current
+            self._watch_segmentation_file(current)
+
+        # Same debounce/stability handling as a direct file-change event.
+        self._seg_stability_path = current
+        self._seg_stability_last_sample = None
+        self._seg_stability_attempts = 0
+        QTimer.singleShot(300, self._check_seg_file_stability)
+
+    def _on_seg_file_changed(self, path: str) -> None:
+        """
+        Fired by QFileSystemWatcher whenever the segmentation file is written.
+
+        Some save patterns (write-to-temp-then-rename, which Slicer may use)
+        drop the underlying OS-level watch on the original path once it's
+        replaced rather than modified in place — so the path is re-added
+        unconditionally on every event as a cheap, idempotent safeguard.
+        """
+        if path not in self._seg_watcher.files() and os.path.isfile(path):
+            self._seg_watcher.addPath(path)
+
+        # Debounce: a single "Save" in Slicer can trigger several rapid
+        # change events. Restart the settle timer on every one so the file
+        # is only read once things go quiet.
+        self._seg_stability_path = path
+        self._seg_stability_last_sample = None
+        self._seg_stability_attempts = 0
+        QTimer.singleShot(300, self._check_seg_file_stability)
+
+    def _check_seg_file_stability(self) -> None:
+        """
+        Poll size+mtime a couple of times before trusting the file.
+
+        Slicer's write is not guaranteed atomic, so the watcher can fire
+        while the file is still being written (briefly empty or truncated).
+        Only once two consecutive samples, taken ~150 ms apart, agree on a
+        non-zero size and the same mtime is the file considered stable and
+        safe to re-read. Bounded to a few seconds of retries so a genuinely
+        stuck/locked file doesn't poll forever.
+        """
+        path = self._seg_stability_path
+        self._seg_stability_attempts += 1
+
+        if self._seg_stability_attempts > 30:  # ~a few seconds worst case
+            log(f"[Slicer] Gave up waiting for a stable segmentation file: {path}")
+            return
+
+        try:
+            stat = os.stat(path)
+            sample = (stat.st_size, stat.st_mtime)
+        except OSError:
+            # Mid rename/delete dance — the file may not exist for an instant
+            QTimer.singleShot(150, self._check_seg_file_stability)
+            return
+
+        if sample[0] == 0:
+            self._seg_stability_last_sample = None
+            QTimer.singleShot(150, self._check_seg_file_stability)
+            return
+
+        if sample == self._seg_stability_last_sample:
+            self._recompute_and_display(
+                path,
+                on_success=lambda m: self._set_status(
+                    f"Volume updated from Slicer edit — {m['volume_ml']:.3f} ml "
+                    f"({datetime.now():%H:%M:%S})"
+                ),
+            )
+            return
+
+        self._seg_stability_last_sample = sample
+        QTimer.singleShot(150, self._check_seg_file_stability)
+
+    def _recompute_and_display(self, path: str, attempt: int = 0, on_success=None) -> None:
+        """
+        Re-read the segmentation file with compute_eat_metrics — the same
+        function used for the very first result — and refresh both
+        self._current_metrics and the volume label from it. This is the only
+        place either of those is updated, so the label and the Scientific
+        Report can never diverge or show a stale value.
+
+        Runs entirely on the GUI thread (no QThread involved — the watcher
+        and its timers all live here), so widget access is always safe.
+        Retries briefly on transient read failures (e.g. file momentarily
+        locked by Slicer) instead of raising.
+        """
+        try:
+            metrics = compute_eat_metrics(path, log_fn=log)
+        except Exception as exc:
+            if attempt < 2:
+                log(f"[Slicer] Segmentation read failed (attempt {attempt + 1}), retrying…")
+                QTimer.singleShot(250, lambda: self._recompute_and_display(path, attempt + 1, on_success))
+            else:
+                log(f"[Slicer] Giving up re-reading segmentation after edit: {exc}")
+            return
+
+        self._current_metrics = metrics
+        self._lbl_volume.setText(f"{metrics['volume_ml']:.3f}")
+        if on_success:
+            on_success(metrics)
+
     def _open_in_slicer(self) -> None:
         """Launch 3D Slicer and auto-load all phase volumes + segmentation."""
         if not self._seg_dir:
@@ -895,10 +1178,19 @@ class MainWindow(QMainWindow):
     def _save_scientific_report(self) -> None:
         if not self._seg_path:
             return
+        if self._current_metrics is None:
+            QMessageBox.warning(
+                self, "No Volume Available",
+                "No segmentation metrics are available yet. Please wait for the "
+                "pipeline (or a Slicer edit) to finish, then try again."
+            )
+            return
         try:
-            from core.volume_calc import compute_eat_metrics, write_scientific_report
+            # Read from the same shared, watcher-refreshed metrics the volume
+            # label displays — never a separate, independently-timed re-read —
+            # so the report can never contain a value older than what's shown.
             case_name = Path(self._case_path).name
-            metrics   = compute_eat_metrics(self._seg_path, log_fn=log)
+            metrics   = self._current_metrics
             report_path = write_scientific_report(
                 metrics=metrics,
                 case_name=case_name,

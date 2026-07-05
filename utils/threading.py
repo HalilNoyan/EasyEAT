@@ -16,6 +16,7 @@ error(str)               Error message on failure
 from __future__ import annotations
 
 import os
+import shutil
 from typing import Dict
 
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -40,12 +41,14 @@ class PipelineWorker(QThread):
         case_path: str,
         work_dir: str,
         model_config: Dict[str, str],
+        phase_assignment: dict | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.case_path    = case_path
-        self.work_dir     = work_dir
-        self.model_config = model_config
+        self.case_path        = case_path
+        self.work_dir         = work_dir
+        self.model_config     = model_config
+        self.phase_assignment = phase_assignment
 
     # ------------------------------------------------------------------
     # QThread entry point
@@ -61,12 +64,22 @@ class PipelineWorker(QThread):
         nrrd_dir = os.path.join(self.work_dir, "input")
         seg_dir  = os.path.join(self.work_dir, "segmentation")
 
+        # The work directory can be reused across different case folders.
+        # Without clearing it first, leftover files from a previous case
+        # linger here: nnUNet then sees more "cases" than actually present
+        # in this run, and the segmentation-file glob in _on_pipeline_done
+        # could even pick up a stale result instead of the one just computed.
+        for stale_dir in (nrrd_dir, seg_dir):
+            if os.path.isdir(stale_dir):
+                shutil.rmtree(stale_dir)
+
         # ── Step 1: Extract Dixon phases ──────────────────────────────
         self._emit_status("Extracting Dixon phases…", 5)
         phases = extract_dixon_phases(
             self.case_path,
             nrrd_dir,
             log_fn=self.log_message.emit,
+            phase_assignment=self.phase_assignment,
         )
         self._emit_status(
             f"Extracted {len(phases)} phase(s): {', '.join(phases.keys())}",

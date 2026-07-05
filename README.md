@@ -1,114 +1,162 @@
 # EasyEAT
 
-**Epicardial Adipose Tissue Analyser**  
-Automated segmentation and volumetry of EAT from Dixon LGE MRI using nnUNet v2.
+**Epicardial Adipose Tissue Analyser**
+Automated segmentation and volumetry of ventricular EAT from 3D Dixon CMR using nnUNet v2.
 
 ---
 
-## Overview
+## Supported Platforms
 
-EasyEAT is a cross-platform (macOS + Windows) desktop application that:
+| Platform | Status |
+|----------|--------|
+| **macOS (Apple Silicon)** | Officially supported (MPS acceleration) |
+| **Windows + NVIDIA/CUDA** | Officially supported (CUDA acceleration) |
+| **Windows (CPU only)** | Supported, slower |
+| **Linux** | Not officially supported / not tested. The code itself is platform-neutral, so it will likely work if you install torch analogous to the Windows instructions below, but you are on your own. |
 
-1. Accepts a patient DICOM folder containing a Dixon LGE sequence
-2. Automatically detects and converts the four Dixon phases (opp / in / fat / water) to NRRD
-3. Runs nnUNet v2 inference in the background
-4. Reports the EAT volume in ml
-5. Provides an interactive MPR viewer for visual inspection
-
----
-
-## Requirements
-
-| Component | Version |
-|-----------|---------|
-| Python    | 3.10+   |
-| PyQt6     | ≥ 6.4   |
-| SimpleITK | ≥ 2.2   |
-| numpy     | ≥ 1.24  |
-| vtk       | ≥ 9.2   |
-| nnUNet v2 | latest  |
+You need **Python 3.10, 3.11, 3.12, or 3.13**. Python 3.14+ is not yet supported by PyTorch and nnUNet.
 
 ---
 
 ## Installation
 
-### 1. Create a virtual environment
+Installation is two separate steps **in this order**:
+
+1. Install PyTorch — the one dependency that depends on your hardware.
+2. Install EasyEAT itself (pulls in nnUNet, the GUI, etc.) using **one of three** ways: conda, a global Python install, or `uv`. All three work; `uv` is the recommended, reproducible default.
+
+You are free to pick whichever of the three fits how you already work — you don't need conda or uv installed if you don't already use them.
+
+### Step 1 — Install PyTorch for your hardware
+
+PyTorch is deliberately **not** auto-installed by EasyEAT: the correct build depends on your GPU, and only you know which one you have. Pick the matching command:
+
+| Your hardware | Command |
+|----------------|---------|
+| **macOS (Apple Silicon or Intel)** | `pip install torch` |
+| **Windows with NVIDIA GPU (CUDA)** | `pip install torch --index-url https://download.pytorch.org/whl/cu124` |
+| **Windows without NVIDIA GPU (CPU only)** | `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
+
+Run this **inside the environment you intend to use** (see Step 2):
+- conda: after `conda activate <env>`, before `pip install -e .`
+- global: just run it, before `pip install -e .`
+- uv: after `uv venv` + activating it, before `uv sync` (see the uv instructions below — order matters here)
+
+### Step 2 — Install EasyEAT
+
+Pick ONE of the following.
+
+#### (a) conda
 
 ```bash
-python -m venv .venv
-
-# macOS / Linux
-source .venv/bin/activate
-
-# Windows
-.venv\Scripts\activate
+conda create -n easyeat python=3.11
+conda activate easyeat
+# Step 1: install torch for your hardware (see table above), e.g.:
+pip install torch
+# Step 2: install everything else
+pip install -e .
 ```
 
-### 2. Install dependencies
+#### (b) Global Python install
 
 ```bash
-pip install -r requirements.txt
+# Step 1: install torch for your hardware (see table above), e.g.:
+pip install torch
+# Step 2: install everything else
+pip install -e .
 ```
 
-### 3. Install nnUNet v2
+#### (c) uv — recommended, reproducible
 
-Follow the [official nnUNet v2 installation guide](https://github.com/MIC-DKFZ/nnUNet):
+`uv` resolves and installs the exact tested dependency versions from `uv.lock`. Torch is deliberately excluded from that lock resolution (it must stay whatever you installed for your hardware in Step 1), so the sync command explicitly excludes it:
 
 ```bash
-pip install nnunetv2
+uv venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+
+# Step 1: install torch for your hardware (see table above), e.g.:
+uv pip install torch
+
+# Step 2: install everything else, without touching the torch you just installed
+uv sync --no-install-package torch --inexact
 ```
 
-### 4. Set up your model
+> **Important:** always use `uv sync --no-install-package torch --inexact`, never a bare `uv sync`. A bare `uv sync` will reconcile the environment exactly against `uv.lock` and **uninstall** the torch build you manually installed in Step 1, replacing it with a generic CPU/default wheel. This is a deliberate uv behaviour, not a bug — the flags above tell it to leave torch alone.
 
-Place your trained nnUNet model in a folder (e.g. `~/nnunet_models/`) with the
-standard nnUNet directory structure:
-
-```
-nnunet_models/
-└── Dataset001_EAT/
-    └── nnUNetTrainer__nnUNetPlans__3d_fullres/
-        └── fold_0/
-            ├── checkpoint_best.pth
-            └── ...
-```
+**If you run into dependency issues with conda or a global install**, switch to the uv path — it is the one guaranteed to match the tested versions in `uv.lock`.
 
 ---
 
-## Running the app
+## Model Weights
 
+Model weights are **not** included in this repository (too large for Git, and distributed separately for data-governance reasons). Ask the project maintainer for the trained nnUNet weights folder, then place it under:
+
+```
+EasyEAT/models/
+└── Dataset003_EAT/                              (or Dataset00X_<name>)
+    └── nnUNetTrainer__nnUNetPlans__3d_fullres/
+        ├── dataset.json
+        ├── plans.json
+        ├── fold_0/
+        │   └── checkpoint_final.pth
+        ├── fold_1/
+        │   └── checkpoint_final.pth
+        └── ... (fold_2 – fold_4)
+```
+
+EasyEAT auto-detects any valid model dropped into `models/` on startup — no configuration needed. You can inspect what was detected via the **⚙ Model** button in the app.
+
+---
+
+## Running EasyEAT
+
+| Platform | What to do |
+|----------|-----------|
+| **macOS** | Double-click `launch.command` |
+| **Windows** | Double-click `launch.bat` |
+
+The launcher does **not** install anything — it only checks whether a working Python environment (torch + nnunetv2 importable) is available and starts the app with it. It looks in this order:
+1. `.venv` in the project folder (created by `uv sync`)
+2. Whatever `python3`/`python` is active on your PATH (a conda environment activated in the same terminal, or a global install)
+
+If neither works, it prints the three installation paths above and exits — it will never silently create a broken or empty environment.
+
+> **conda users:** double-clicking `launch.command`/`launch.bat` from Finder/Explorer does **not** have your conda environment active. Open a terminal, `conda activate easyeat`, and run `./launch.command` (macOS) or `launch.bat` (Windows) from there instead — or simply run `python main.py` / `easyeat`.
+
+Alternatively, from any activated environment you can just run:
 ```bash
 python main.py
+# or, since EasyEAT installs a console entry point:
+easyeat
 ```
 
----
-
-## Configuration
-
-Click **⚙ Configure Model** in the top-right corner to set:
-
-| Field | Description | Example |
-|-------|-------------|---------|
-| nnUNet_results path | Root of your model folder | `/Users/you/nnunet_models` |
-| Dataset ID | nnUNet dataset number | `001` |
-| Configuration | nnUNet config name | `3d_fullres` |
-| Fold | Which fold to use | `0` or `all` |
-
-The `nnUNet_raw` and `nnUNet_preprocessed` paths are optional; they default to
-subfolders of the results directory if left blank.
+The app prints/logs which compute device it is using (CUDA / MPS / CPU) once at startup — check the log panel or console if you're unsure whether GPU acceleration is active.
 
 ---
 
-## DICOM requirements
+## What the App Does
 
-The app identifies Dixon series by looking for **"dixon"** in the DICOM
-`SeriesDescription` tag (0008|103e). Ensure your sequences are labelled:
+1. Select a patient DICOM folder containing a Dixon LGE sequence
+2. EasyEAT automatically finds and converts the four Dixon phases (opposed / in / fat / water) to NRRD — searching sub-folders recursively
+3. nnUNet v2 runs inference in the background (GPU accelerated on Apple Silicon and NVIDIA)
+4. The EAT volume is reported in ml
+5. Results can be inspected in the built-in MPR viewer or opened directly in 3D Slicer
+
+---
+
+## DICOM Requirements
+
+The app identifies Dixon series by looking for **"dixon"** (case-insensitive) in the DICOM
+`SeriesDescription` tag. Each phase must be recognisable from its description:
 
 | Phase | SeriesDescription must contain |
 |-------|-------------------------------|
-| Opposed-phase | `dixon` + one of: `opp`, `opposed` |
-| In-phase      | `dixon` + `in` |
-| Fat           | `dixon` + `fat` or `_f` |
-| Water         | `dixon` + `water` or `_w` |
+| Opposed-phase | `dixon` + `opp` or `opposed` |
+| In-phase | `dixon` + `in` |
+| Fat | `dixon` + `fat` or a standalone `f` token |
+| Water | `dixon` + `water` or a standalone `w` token |
+
+Matching is done per underscore/hyphen/space-separated word, so `Dixon_LGE_fat`, `Dixon-LGE-water`, etc. all work correctly.
 
 **Example valid descriptions:**
 ```
@@ -118,105 +166,79 @@ Dixon_LGE_fat
 Dixon_LGE_water
 ```
 
+If the selected folder (or any of its sub-folders) contains no readable DICOM files at all, EasyEAT reports this clearly instead of crashing.
+
 ---
 
-## MPR Viewer controls
+## MPR Viewer Controls
 
 | Control | Action |
 |---------|--------|
 | Left-drag on a plane | Pan the view |
 | Right-drag | Zoom |
-| Middle-drag | Window/level |
 | Click on crosshair | Move reslice position |
-| Phase radio buttons | Switch base image |
-| Opacity slider | Adjust segmentation transparency |
-| 2CH / 4CH / SAX | Apply cardiac orientation presets |
-| Reset Views | Restore default orientation |
+| Phase radio buttons | Switch base image (opp / in / fat / water) |
+| Opacity slider | Adjust segmentation overlay transparency |
+| Reset Views | Restore default camera orientation |
 
 ---
 
-## Project structure
+## 3D Slicer Integration
 
-```
-EasyEAT/
-├── main.py                   # Application entry point
-├── requirements.txt
-├── README.md
-├── gui/
-│   ├── main_window.py        # Main application window
-│   └── mpr_viewer.py         # VTK-based MPR viewer
-├── core/
-│   ├── dicom_processing.py   # DICOM scan + Dixon phase extraction
-│   ├── inference.py          # nnUNet v2 subprocess wrapper
-│   └── volume_calc.py        # EAT volume computation
-└── utils/
-    ├── logger.py             # Central Qt-signal logger
-    └── threading.py          # QThread pipeline worker
-```
+Click **Open in 3D Slicer** to load all four Dixon phases and the EAT segmentation
+directly into Slicer. Any version of Slicer 4.11 or newer is supported.
+
+If Slicer is not detected automatically, click **⚙ Set Slicer Path** to locate it manually.
 
 ---
 
-## Example nnUNet command (for reference)
+## macOS — First-Time Security Warning
 
-The app internally runs a command equivalent to:
+When the project is copied from a USB drive or another Mac, macOS flags `launch.command` as coming from
+an "unidentified developer" and blocks it from running.
 
+**Fix — do this once:**
+
+1. Open Terminal
+2. Run:
 ```bash
-nnUNetv2_predict \
-  -i /path/to/case/easyeat_output/input \
-  -o /path/to/case/easyeat_output/segmentation \
-  -d 003 \
-  -c 3d_fullres \
-  -f all
+xattr -cr /path/to/EasyEAT_V1
 ```
+Replace `/path/to/EasyEAT_V1` with the actual folder path (drag the folder into Terminal
+to auto-fill the path).
 
-`-f all` ensembles all available fold checkpoints found in the model folder.
-If only one fold is present, use `-f 0` (or whichever fold number it is).
-
-With environment variables:
-```bash
-export nnUNet_results=/path/to/nnunet_models
-export nnUNet_raw=/path/to/nnunet_models/raw
-export nnUNet_preprocessed=/path/to/nnunet_models/preprocessed
-```
-
----
-
-## Notes for model-specific configuration
-
-- **Dataset ID**: Must match the folder name `DatasetXXX_*` in your
-  `nnUNet_results` directory (zero-padded to 3 digits).
-- **Configuration**: Typically `3d_fullres` for cardiac MRI. Use `3d_lowres`
-  or `2d` if your model was trained with a different config.
-- **Fold**: Use `0` for a single fold, or `all` to ensemble all available folds.
-- **Label value**: By default EasyEAT assumes label `1` = EAT. Edit
-  `core/volume_calc.py` → `compute_eat_volume(label_value=...)` to change this.
+After that, double-clicking `launch.command` will work normally.
 
 ---
 
 ## Troubleshooting
 
-**"No Dixon series found"**  
-→ Verify `SeriesDescription` contains "dixon" (case-insensitive) in your DICOM.
+**macOS: "launch.command cannot be opened"**
+→ Run `xattr -cr /path/to/EasyEAT_V1` in Terminal (see section above).
 
-**"nnUNetv2_predict not found"**  
-→ Make sure nnUNet v2 is installed in the active virtual environment.
+**Launcher prints "no working Python environment found"**
+→ Neither `.venv` nor your active `python3`/`python` has both `torch` and `nnunetv2` importable. Follow the Installation section above for conda, global, or uv.
 
-**MPR viewer shows blank / crashes**  
-→ Install VTK: `pip install vtk`. Minimum version 9.2.
+**uv: my manually-installed CUDA/MPS torch got replaced with a generic build**
+→ You (or a script) ran a bare `uv sync`. Reinstall torch for your hardware (Step 1), then always sync with:
+```bash
+uv sync --no-install-package torch --inexact
+```
 
-**macOS: app doesn't launch**  
-→ Ensure you're using a framework build of Python:
-  `brew install python-tk` or use the official python.org installer.
+**"No Dixon series found" / "No DICOM series could be found"**
+→ Check that your DICOM `SeriesDescription` contains the word "dixon", and that the four phases are distinguishable per the DICOM Requirements table above. The error message lists the series descriptions that were actually found, which helps identify naming mismatches.
 
-**Where to copy from your training machine**
+**"No valid nnUNet model found"**
+→ The `models/` folder must contain the nnUNet weights. See the Model Weights section above for the expected structure.
 
-Your nnUNet_results/
-└── Dataset003_EAT/
-    └── nnUNetTrainer__nnUNetPlans__3d_fullres/
-        ├── plans.json          ← copy
-        ├── dataset.json        ← copy
-        ├── fold_0/
-        │   └── checkpoint_best.pth   ← copy (skip checkpoint_final.pth, progress.png, etc.)
-        ├── fold_1/ …
-        └── fold_4/ …
-Drop that Dataset003_EAT/ folder directly into EasyEAT/models/. The app will auto-detect it — no configuration needed.
+**MPR viewer shows blank or crashes**
+→ VTK failed to initialise. This is non-fatal — all other features still work. Try restarting the app.
+
+**Windows: pip fails with path errors during install**
+→ Move the EasyEAT folder to a shorter path such as `C:\EasyEAT\` and retry. Windows has a 260-character path limit that can cause failures in deeply nested folders.
+
+---
+
+## Contact
+
+Questions or support: [halil.noyan@charite.de](mailto:halil.noyan@charite.de)

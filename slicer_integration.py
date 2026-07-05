@@ -227,7 +227,12 @@ seg_hits = (
 seg_node = None
 if seg_hits:
     seg_node = slicer.util.loadSegmentation(seg_hits[0])
-    seg_node.SetName(f"{{case_name}}_EAT_segmentation")
+    # Deliberately NOT renamed: loadSegmentation() associates the node with a
+    # storage node pointing at seg_hits[0]. Renaming the node here made
+    # Slicer's Save dialog suggest a filename derived from the new name
+    # instead of the original path — so a user clicking "Save" wrote a
+    # SECOND file instead of overwriting the original in place, which
+    # EasyEAT's auto-refresh (watching the original path) never saw.
     print(f"[EasyEAT] Loaded segmentation: {{seg_hits[0]}}")
 else:
     print(f"[EasyEAT] WARNING: no segmentation file found in {{seg_dir}}")
