@@ -391,6 +391,16 @@ def _convert_series(
         # lock so concurrent phase conversions can actually overlap.
         image = reader.Execute()
 
+        # Enhanced multi-frame DICOM (one file per series, all slices packed
+        # as frames inside it — SOPClassUID 1.2.840.10008.5.1.4.1.1.4.1 and
+        # similar) comes back from ImageSeriesReader as 4D with a trailing
+        # singleton dimension, e.g. size (272, 272, 80, 1). nnUNet's IO only
+        # accepts 3D volumes, so collapse that extra axis away here.
+        if image.GetDimension() == 4 and image.GetSize()[-1] == 1:
+            size = list(image.GetSize())
+            size[-1] = 0
+            image = sitk.Extract(image, size, [0] * image.GetDimension())
+
         # Locale is process-wide, not thread-local, so the set/write/restore
         # window below must be serialized across concurrently-converting
         # phases — otherwise one thread's restore could flip the locale back
