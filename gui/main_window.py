@@ -35,6 +35,7 @@ from utils.logger import get_emitter, log
 from core.model_detection import find_model, list_models
 from core.device_utils import get_best_device, device_display_name
 from core.volume_calc import compute_eat_metrics, write_scientific_report
+from core.model_download import ModelDownloadWorker
 from gui.phase_assignment_dialog import DixonPhaseAssignmentDialog
 from slicer_integration import (
     find_slicer_executable,
@@ -330,6 +331,9 @@ class MainWindow(QMainWindow):
 
         # Show model status after UI is up
         self._refresh_model_status()
+        
+        # Start background model download
+        self._start_model_download()
 
         # Report the auto-detected compute device once, up front (CUDA > MPS > CPU)
         device = get_best_device()
@@ -781,6 +785,33 @@ class MainWindow(QMainWindow):
                 f"✓  {m['_dataset_name']}  ·  {m['configuration']}  ·  {fold_label}"
             )
             self._lbl_model_status.setStyleSheet(f"color:{_SUCCESS}; font-size:11px;")
+
+    def _start_model_download(self) -> None:
+        self._lbl_model_status.setText("⏳ Downloading model weights...")
+        self._lbl_model_status.setStyleSheet(f"color:{_ACCENT}; font-size:11px;")
+        
+        self._download_worker = ModelDownloadWorker(_MODELS_DIR)
+        self._download_worker.progress.connect(self._on_download_progress)
+        self._download_worker.finished.connect(self._on_download_finished)
+        self._download_worker.start()
+
+    def _on_download_progress(self, msg: str) -> None:
+        log(f"[Download] {msg}")
+
+    def _on_download_finished(self, success: bool) -> None:
+        if success:
+            log("[Download] Model weights downloaded successfully.")
+        else:
+            log("[Download] Model weights download failed.")
+        
+        # Re-scan models
+        self._available_models = list_models(str(_MODELS_DIR))
+        if self._available_models:
+            self._active_model_idx = 0
+            self._active_fold = self._available_models[0]["fold"]
+            self._model_config = self._build_model_config()
+            
+        self._refresh_model_status()
 
     def _open_phase_assignment(self) -> None:
         """Open the manual Dixon phase assignment dialog for the current case."""
