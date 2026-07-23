@@ -1,0 +1,68 @@
+cff-version: 1.2.0
+message: "If you use this software or the model weights, please cite the following preprint:"
+title: "EasyEAT: Deep-Learning-based Quantification of Epicardial Adipose Tissue"
+authors:
+  - family-names: Noyan
+    given-names: H.
+  - family-names: Hickstein
+    given-names: R.
+  - family-names: Ammann
+    given-names: C.
+  - family-names: Kuhnt
+    given-names: J.
+  - family-names: Fenski
+    given-names: M.
+  - family-names: Prieto
+    given-names: C.
+  - family-names: Botnar
+    given-names: R. M.
+  - family-names: Hadler
+    given-names: T.
+  - family-names: Hickstein
+    given-names: C.
+  - family-names: Daud
+    given-names: E.
+  - family-names: Blaszczyk
+    given-names: E.
+  - family-names: Groeschel
+    given-names: J.
+  - family-names: Lim
+    given-names: C.
+  - family-names: Schulz-Menger
+    given-names: J.
+preferred-citation:
+  type: article
+  status: preprint
+  title: "Deep-Learning-based Quantification of Epicardial Adipose Tissue by 3D Dixon Cardiovascular Magnetic Resonance"
+  authors:
+    - family-names: Noyan
+      given-names: H.
+    - family-names: Hickstein
+      given-names: R.
+    - family-names: Ammann
+      given-names: C.
+    - family-names: Kuhnt
+      given-names: J.
+    - family-names: Fenski
+      given-names: M.
+    - family-names: Prieto
+      given-names: C.
+    - family-names: Botnar
+      given-names: R. M.
+    - family-names: Hadler
+      given-names: T.
+    - family-names: Hickstein
+      given-names: C.
+    - family-names: Daud
+      given-names: E.
+    - family-names: Blaszczyk
+      given-names: E.
+    - family-names: Groeschel
+      given-names: J.
+    - family-names: Lim
+      given-names: C.
+    - family-names: Schulz-Menger
+      given-names: J.
+  doi: "10.64898/2026.06.30.26356920"
+  date-published: "2026-07-02"
+  journal: "medRxiv"
