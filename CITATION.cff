@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use this software or the model weights, please cite the following preprint:"
+message: "If you use this software or the model weights, please cite the following article:"
 title: "EasyEAT: Deep-Learning-based Quantification of Epicardial Adipose Tissue"
 authors:
   - family-names: Noyan
@@ -24,7 +24,7 @@ authors:
     given-names: E.
   - family-names: Blaszczyk
     given-names: E.
-  - family-names: Groeschel
+  - family-names: Gröschel
     given-names: J.
   - family-names: Lim
     given-names: C.
@@ -32,7 +32,6 @@ authors:
     given-names: J.
 preferred-citation:
   type: article
-  status: preprint
   title: "Deep-Learning-based Quantification of Epicardial Adipose Tissue by 3D Dixon Cardiovascular Magnetic Resonance"
   authors:
     - family-names: Noyan
@@ -57,12 +56,14 @@ preferred-citation:
       given-names: E.
     - family-names: Blaszczyk
       given-names: E.
-    - family-names: Groeschel
+    - family-names: Gröschel
       given-names: J.
     - family-names: Lim
       given-names: C.
     - family-names: Schulz-Menger
       given-names: J.
-  doi: "10.64898/2026.06.30.26356920"
-  date-published: "2026-07-02"
-  journal: "medRxiv"
+  doi: "10.1016/j.jocmr.2026.103723"
+  year: 2026
+  month: 12
+  journal: "Journal of Cardiovascular Magnetic Resonance"
+  start: "103723"

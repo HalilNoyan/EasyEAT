@@ -239,6 +239,14 @@ uv sync --no-install-package torch --inexact
 
 ---
 
+## Citation
+
+If you use EasyEAT or the model weights, please cite:
+
+> Noyan, H., Hickstein, R., Ammann, C., Kuhnt, J., Fenski, M., Prieto, C., Botnar, R. M., Hadler, T., Hickstein, C., Daud, E., Blaszczyk, E., Gröschel, J., Lim, C., & Schulz-Menger, J. (2026). Deep-Learning-based Quantification of Epicardial Adipose Tissue by 3D Dixon Cardiovascular Magnetic Resonance. *Journal of Cardiovascular Magnetic Resonance*, 103723. https://doi.org/10.1016/j.jocmr.2026.103723
+
+---
+
 ## Contact
 
 Questions or support: [halil.noyan@charite.de](mailto:halil.noyan@charite.de)
