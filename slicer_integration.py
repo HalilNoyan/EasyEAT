@@ -27,6 +27,7 @@ import glob
 import json
 import os
 import platform
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -110,6 +111,12 @@ def _executable_to_bundle(exe: str) -> Optional[str]:
 # Slicer detection
 # ---------------------------------------------------------------------------
 
+def _bundle_version(bundle: str) -> list[int]:
+    """Sort key: '3D Slicer 5.13.0 2026-12-13.app' → [5, 13, 0, 2026, 12, 13]."""
+    name = Path(bundle).stem.removeprefix("3D ")
+    return [int(n) for n in re.findall(r"\d+", name)]
+
+
 def find_slicer_executable() -> Optional[str]:
     """
     Search common install locations for 3D Slicer.
@@ -121,8 +128,14 @@ def find_slicer_executable() -> Optional[str]:
     system = platform.system()
 
     if system == "Darwin":
+        # Newer releases install as "3D Slicer <version> <date>.app" instead of
+        # "Slicer.app", so match both names. Of several versions, take the newest.
         bundles: list[str] = ["/Applications/Slicer.app"]
-        bundles.extend(glob.glob("/Applications/Slicer*.app"))
+        versioned = (
+            glob.glob("/Applications/Slicer*.app")
+            + glob.glob("/Applications/3D Slicer*.app")
+        )
+        bundles.extend(sorted(versioned, key=_bundle_version, reverse=True))
         for b in bundles:
             if os.path.isdir(b) and _bundle_to_executable(b):
                 return b          # return the .app bundle path

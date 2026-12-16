@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10, <3.14"
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'win32'",
@@ -564,6 +564,7 @@ name = "easyeat"
 version = "1.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "huggingface-hub" },
     { name = "nnunetv2" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
@@ -585,6 +586,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "huggingface-hub", specifier = ">=0.19.0" },
     { name = "nnunetv2", specifier = ">=2.5,<3" },
     { name = "numpy", specifier = ">=1.24.0,<3" },
     { name = "packaging", specifier = ">=20.0" },

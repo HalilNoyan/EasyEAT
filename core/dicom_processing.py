@@ -12,17 +12,21 @@ using the nnUNet v2 naming convention:
 
 from __future__ import annotations
 
+import io
 import locale
 import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import BinaryIO, Callable, Dict, Optional
 
 import numpy as np
 import SimpleITK as sitk
+from pydicom import Dataset
+from pydicom.filereader import read_partial
 
 # Guards the brief window where the process-wide LC_NUMERIC locale is forced
 # to "C" for NRRD writing (see _convert_series). Locale is process-global, not
@@ -55,7 +59,8 @@ class SeriesInfo:
     series_number: Optional[int]
     n_slices: int
     echo_time: Optional[float]
-    files: list[str]  # spatially sorted (GDCM series order)
+    files: list[str]  # spatially sorted, unless slice_order_known is False
+    slice_order_known: bool = True  # False → GDCM must sort before converting
 
     @property
     def representative_file(self) -> str:
@@ -118,21 +123,7 @@ def list_all_series(
         else:
             print(msg)
 
-    series_map = _discover_series(str(case_path), _log)
-
-    result: list[SeriesInfo] = []
-    for sid, (files, desc) in series_map.items():
-        series_number = _parse_int(_read_tag(files[0], "0020|0011"))
-        echo_time = _parse_float(_read_tag(files[0], "0018|0081"))
-        result.append(SeriesInfo(
-            series_uid=sid,
-            description=desc,
-            series_number=series_number,
-            n_slices=len(files),
-            echo_time=echo_time,
-            files=files,
-        ))
-
+    result = _discover_series(str(case_path), _log)
     result.sort(key=lambda s: (s.series_number is None, s.series_number or 0))
     return result
 
@@ -283,7 +274,8 @@ def extract_dixon_phases(
         channel_suffix = PHASE_TO_CHANNEL[phase_key]
         out_name = f"{case_name}{channel_suffix}.nrrd"
         out_path = os.path.join(output_dir, out_name)
-        to_convert.append((phase_key, s.description, s.files, out_path))
+        files = s.files if s.slice_order_known else _gdcm_slice_order(s, _log)
+        to_convert.append((phase_key, s.description, files, out_path))
 
     if to_convert:
         for _phase_key, desc, files, out_path in to_convert:
@@ -296,7 +288,13 @@ def extract_dixon_phases(
             }
             for future in as_completed(futures):
                 desc, out_path = futures[future]
-                future.result()  # re-raises if _convert_series failed
+                try:
+                    future.result()  # re-raises if _convert_series failed
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Could not convert '{desc}' — one of its DICOM files may be "
+                        f"damaged or incomplete.\n\n{exc}"
+                    ) from exc
                 _log(f"[DICOM]   Done  '{desc}'  →  {os.path.basename(out_path)}")
 
     output_files = {phase_key: out_path for phase_key, _desc, _files, out_path in to_convert}
@@ -315,57 +313,180 @@ def extract_dixon_phases(
 # Internal helpers
 # ---------------------------------------------------------------------------
 
+# Header tags needed to group, name and sort the files of a case folder. They
+# all sit near the start of a DICOM file, so the scan stops reading there —
+# before the per-frame headers and pixel data that make up almost the entire
+# file size.
+_TAG_SOP_CLASS = 0x00080016
+_TAG_DESCRIPTION = 0x0008103E
+_TAG_ECHO_TIME = 0x00180081
+_TAG_SERIES_UID = 0x0020000E
+_TAG_SERIES_NUMBER = 0x00200011
+_TAG_INSTANCE_NUMBER = 0x00200013
+_TAG_POSITION = 0x00200032
+_TAG_ORIENTATION = 0x00200037
+_TAG_ROWS = 0x00280010  # last one; only images have it (not reports, PDFs, …)
+_HEADER_TAGS = [
+    _TAG_SOP_CLASS, _TAG_DESCRIPTION, _TAG_ECHO_TIME, _TAG_SERIES_UID,
+    _TAG_SERIES_NUMBER, _TAG_INSTANCE_NUMBER, _TAG_POSITION, _TAG_ORIENTATION,
+    _TAG_ROWS,
+]
+_MR_IMAGE_STORAGE = "1.2.840.10008.5.1.4.1.1.4"  # classic MR, one slice per file
+_MR_SPECTROSCOPY_STORAGE = "1.2.840.10008.5.1.4.1.1.4.2"  # has rows, but no image
+
+# How much of each file the scan reads. All _HEADER_TAGS normally fit into a
+# fraction of this; if not, _read_header() continues in the file itself.
+_START_BYTES = 32 * 1024
+
+
+@dataclass
+class _FileHeader:
+    """The few header values the scan needs from one DICOM image file."""
+    path: str
+    sop_class: str
+    series_uid: str
+    description: str
+    series_number: Optional[int]
+    instance_number: Optional[int]
+    echo_time: Optional[float]
+    position: Optional[np.ndarray]     # ImagePositionPatient (3 values)
+    orientation: Optional[np.ndarray]  # ImageOrientationPatient (6 values)
+
+
 def _discover_series(
     root: str,
     log_fn: Callable[[str], None],
-) -> Dict[str, tuple]:
+) -> list[SeriesInfo]:
     """
-    Walk *root* and collect all DICOM series.
+    Walk *root* and collect all DICOM image series.
 
-    Returns dict: series_uid → (file_list, series_description).
+    Every file is opened once and only its first kilobytes are read. Which
+    series a file belongs to is stored nowhere but in its own header — folders
+    and file names are not reliable for that — so no file is skipped, and the
+    scan does not stop early once four phases were found.
     """
-    reader = sitk.ImageSeriesReader()
-    series_map: Dict[str, tuple] = {}
+    started = time.perf_counter()
+    paths = [
+        os.path.join(dirpath, name)
+        for dirpath, _dirs, filenames in os.walk(root)
+        for name in filenames
+    ]
 
-    for dirpath, _dirs, filenames in os.walk(root):
-        if not filenames:
-            continue
+    unreadable = 0
+    folders: Dict[str, Dict[str, list[_FileHeader]]] = {}  # folder → uid → files
 
-        # Fast path: standard 128-byte-preamble + "DICM" magic check.
-        dicom_files = [f for f in filenames if _is_dicom(os.path.join(dirpath, f))]
+    # Reading is waiting for the disk, so it runs in parallel. Parsing is pure
+    # Python and would only be slowed down by threads. Batches limit memory.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for i in range(0, len(paths), 512):
+            batch = paths[i:i + 512]
+            for path, start in zip(batch, pool.map(_read_start, batch)):
+                try:
+                    header = _read_header(path, start)
+                except Exception:
+                    unreadable += 1
+                    continue
+                if header is not None:
+                    by_uid = folders.setdefault(os.path.dirname(path), {})
+                    by_uid.setdefault(header.series_uid, []).append(header)
 
-        # Fallback: some scanners/PACS export DICOM without the standard
-        # preamble. If the fast check found nothing in a non-empty folder,
-        # try to actually parse each file as DICOM before giving up on it.
-        if not dicom_files:
-            dicom_files = [
-                f for f in filenames
-                if _is_dicom_fallback(os.path.join(dirpath, f))
-            ]
+    found: Dict[str, SeriesInfo] = {}
+    repeated = 0
+    for by_uid in folders.values():
+        for uid in sorted(by_uid):
+            if uid in found:
+                repeated += 1
+            else:
+                found[uid] = _build_series(uid, by_uid[uid], log_fn)
 
-        if not dicom_files:
-            continue
+    log_fn(f"[DICOM] Checked {len(paths)} files in {time.perf_counter() - started:.1f} s")
+    if unreadable:
+        log_fn(f"[DICOM]   WARNING: {unreadable} file(s) could not be read and were skipped")
+    if repeated:
+        log_fn(
+            f"[DICOM]   WARNING: {repeated} series occur in more than one folder — "
+            "only the files in the first folder are used"
+        )
+    return list(found.values())
 
-        try:
-            series_ids = reader.GetGDCMSeriesIDs(dirpath)
-        except Exception as exc:
-            log_fn(f"[DICOM]   WARNING: Could not read series IDs in {dirpath}: {exc}")
-            continue
 
-        for sid in series_ids:
-            if sid in series_map:
-                continue
-            try:
-                files = list(reader.GetGDCMSeriesFileNames(dirpath, sid))
-            except Exception:
-                files = []
-            if not files:
-                continue
+def _build_series(
+    uid: str,
+    headers: list[_FileHeader],
+    log_fn: Callable[[str], None],
+) -> SeriesInfo:
+    """Combine the files of one series into a SeriesInfo."""
+    ordered = _sort_by_position(headers)
+    order_known = ordered is not None
+    if ordered is None:
+        ordered = sorted(headers, key=lambda h: (h.instance_number or 0, h.path))
 
-            desc = _read_tag(files[0], "0008|103e")
-            series_map[sid] = (files, desc)
+    # DICOM requires the description to be identical in all files of a series.
+    descriptions = sorted({h.description for h in headers})
+    if len(descriptions) > 1:
+        log_fn(
+            f"[DICOM]   WARNING: files of one series carry different descriptions "
+            f"{descriptions} — using '{ordered[0].description}'"
+        )
 
-    return series_map
+    first = ordered[0]
+    return SeriesInfo(
+        series_uid=uid,
+        description=first.description,
+        series_number=first.series_number,
+        n_slices=len(ordered),
+        echo_time=first.echo_time,
+        files=[h.path for h in ordered],
+        slice_order_known=order_known,
+    )
+
+
+def _sort_by_position(headers: list[_FileHeader]) -> Optional[list[_FileHeader]]:
+    """
+    Sort the files of one series along the slice normal, as GDCM does.
+
+    Returns None if the headers leave any doubt about the order (missing or
+    repeated positions, differing orientations, anything but classic MR
+    images). Such a series is left to GDCM itself, see _gdcm_slice_order().
+    """
+    if len(headers) == 1:
+        return list(headers)
+    if any(
+        h.sop_class != _MR_IMAGE_STORAGE or h.position is None or h.orientation is None
+        for h in headers
+    ):
+        return None
+
+    orientation = headers[0].orientation
+    if any(np.abs(h.orientation - orientation).max() > 1e-4 for h in headers):
+        return None
+    normal = np.cross(orientation[:3], orientation[3:])
+    if abs(np.linalg.norm(normal) - 1.0) > 1e-3:
+        return None
+
+    distances = np.array([h.position for h in headers]) @ normal
+    order = np.argsort(distances, kind="stable")
+    if np.diff(distances[order]).min() < 1e-3:  # mm
+        return None
+    return [headers[i] for i in order]
+
+
+def _gdcm_slice_order(series: SeriesInfo, log_fn: Callable[[str], None]) -> list[str]:
+    """
+    Let GDCM sort a series whose slice order the scan could not determine.
+
+    Slow, because GDCM reads the whole folder for this — hence only done for
+    series that are actually converted.
+    """
+    log_fn(f"[DICOM]   Slice order of '{series.description}' is ambiguous — sorting with GDCM")
+    folder = os.path.dirname(series.files[0])
+    files = list(sitk.ImageSeriesReader.GetGDCMSeriesFileNames(folder, series.series_uid))
+    if len(files) != len(series.files):
+        raise RuntimeError(
+            f"GDCM could only read {len(files)} of {len(series.files)} files of "
+            f"'{series.description}' — the others may be damaged or incomplete."
+        )
+    return files
 
 
 def _convert_series(
@@ -492,18 +613,121 @@ def _detect_phase(description: str) -> Optional[str]:
     return None
 
 
-def _read_tag(dicom_path: str, tag: str) -> str:
-    """Read a single metadata tag from a DICOM file."""
+def _read_start(path: str) -> Optional[bytes]:
+    """Read the first bytes of a file; None if that fails."""
     try:
-        file_reader = sitk.ImageFileReader()
-        file_reader.SetFileName(dicom_path)
-        file_reader.LoadPrivateTagsOn()
-        file_reader.ReadImageInformation()
-        if file_reader.HasMetaDataKey(tag):
-            return file_reader.GetMetaData(tag).strip()
-    except Exception:
-        pass
-    return ""
+        with open(path, "rb", buffering=0) as fh:
+            return fh.read(_START_BYTES)
+    except OSError:
+        return None
+
+
+def _looks_like_dicom(start: bytes) -> bool:
+    """
+    Same rule as ITK's DICOM reader: 'DICM' after the 128-byte preamble or at
+    the very start or — some scanners/PACS export without preamble — a first
+    element from group 0002 or 0008. DICOMDIR index files are left out.
+    """
+    if b"1.2.840.10008.1.3.10" in start[:512]:
+        return False
+    return b"DICM" in (start[128:132], start[:4]) or start[:2] in (b"\x02\x00", b"\x08\x00")
+
+
+def _read_header(path: str, start: Optional[bytes]) -> Optional[_FileHeader]:
+    """
+    Get the header values of one file from its first bytes.
+
+    Returns None for anything that is not a DICOM image. Raises if the file
+    cannot be read, or is DICOM but neither pydicom nor GDCM can parse it.
+    """
+    if start is None:
+        raise OSError(f"Cannot read {path}")
+    if not _looks_like_dicom(start):
+        return None
+
+    try:
+        ds = _parse_tags(io.BytesIO(start))
+    except Exception:  # header longer than _START_BYTES, or damaged
+        try:
+            with open(path, "rb") as fh:
+                ds = _parse_tags(fh)
+        except Exception:
+            return _read_header_gdcm(path)
+
+    def raw(tag: int) -> str:
+        # Text exactly as stored: pydicom's own number types reject slightly
+        # malformed values, which must not make a whole file unreadable.
+        value = getattr(ds.get_item(tag), "value", None)
+        return value.decode("latin-1").strip(" \0") if isinstance(value, bytes) else ""
+
+    sop_class = raw(_TAG_SOP_CLASS)
+    if _TAG_ROWS not in ds or sop_class == _MR_SPECTROSCOPY_STORAGE:
+        return None
+
+    description = ds.get("SeriesDescription") or ""
+    if not isinstance(description, str):  # a backslash makes it multi-valued
+        description = "\\".join(description)
+    return _make_header(
+        path, sop_class, raw(_TAG_SERIES_UID), description,
+        raw(_TAG_SERIES_NUMBER), raw(_TAG_INSTANCE_NUMBER), raw(_TAG_ECHO_TIME),
+        raw(_TAG_POSITION), raw(_TAG_ORIENTATION),
+    )
+
+
+def _parse_tags(fh: BinaryIO) -> Dataset:
+    """
+    Parse _HEADER_TAGS and stop right after the last one.
+
+    Raises EOFError if the data ends before that point.
+    """
+    past_last_tag = False
+
+    def stop_when(tag: int, _vr: Optional[str], _length: int) -> bool:
+        nonlocal past_last_tag
+        past_last_tag = int(tag) > _TAG_ROWS
+        return past_last_tag
+
+    ds = read_partial(fh, stop_when=stop_when, force=True, specific_tags=_HEADER_TAGS)
+    if not past_last_tag:
+        raise EOFError("DICOM header is cut off")
+    return ds
+
+
+def _read_header_gdcm(path: str) -> _FileHeader:
+    """Read the same tags via SimpleITK/GDCM; raises if that fails as well."""
+    reader = sitk.ImageFileReader()
+    reader.SetImageIO("GDCMImageIO")
+    reader.SetFileName(path)
+    reader.ReadImageInformation()
+
+    def raw(tag: str) -> str:
+        return reader.GetMetaData(tag).strip() if reader.HasMetaDataKey(tag) else ""
+
+    return _make_header(
+        path, raw("0008|0016"), raw("0020|000e"), raw("0008|103e"),
+        raw("0020|0011"), raw("0020|0013"), raw("0018|0081"),
+        raw("0020|0032"), raw("0020|0037"),
+    )
+
+
+def _make_header(
+    path: str, sop_class: str, uid: str, description: str, series_number: str,
+    instance_number: str, echo_time: str, position: str, orientation: str,
+) -> _FileHeader:
+    uid = re.sub(r"[^0-9A-Za-z.]", "", uid)  # GDCM's spelling of the UID
+    if not uid:
+        raise ValueError(f"No SeriesInstanceUID in {path}")
+    return _FileHeader(
+        path=path,
+        sop_class=sop_class,
+        series_uid=uid,
+        description=description.strip(),
+        series_number=_parse_int(series_number),
+        instance_number=_parse_int(instance_number),
+        echo_time=_parse_float(echo_time),
+        position=_parse_vector(position, 3),
+        orientation=_parse_vector(orientation, 6),
+    )
 
 
 def _parse_int(raw: str) -> Optional[int]:
@@ -520,29 +744,10 @@ def _parse_float(raw: str) -> Optional[float]:
         return None
 
 
-def _is_dicom(filepath: str) -> bool:
-    """Identify DICOM files via the 128-byte preamble + 'DICM' magic."""
+def _parse_vector(raw: str, length: int) -> Optional[np.ndarray]:
+    """Parse a multi-valued decimal string such as '-120.5\\-98\\34.2'."""
     try:
-        with open(filepath, "rb") as fh:
-            fh.seek(128)
-            return fh.read(4) == b"DICM"
-    except OSError:
-        return False
-
-
-def _is_dicom_fallback(filepath: str) -> bool:
-    """
-    Identify DICOM files that lack the standard 128-byte preamble.
-
-    Some scanners/PACS export "raw" DICOM streams without the Part-10
-    preamble, which _is_dicom() cannot detect. This is only used as a
-    fallback for folders where the fast check found nothing, since actually
-    parsing every file is much slower.
-    """
-    try:
-        reader = sitk.ImageFileReader()
-        reader.SetFileName(filepath)
-        reader.ReadImageInformation()
-        return True
-    except Exception:
-        return False
+        values = np.array([float(v) for v in raw.split("\\")])
+    except ValueError:
+        return None
+    return values if len(values) == length and np.isfinite(values).all() else None

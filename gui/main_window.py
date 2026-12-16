@@ -966,12 +966,14 @@ class MainWindow(QMainWindow):
         import sys
 
         if sys.platform == "darwin":
-            # On macOS use a directory picker — .app bundles are directories.
-            # getExistingDirectory lets the user navigate to and select Slicer.app.
-            path = QFileDialog.getExistingDirectory(
+            # The native macOS dialog treats .app bundles as files, so a
+            # directory picker greys them out. A file picker can select them
+            # and returns the path of the bundle.
+            path, _ = QFileDialog.getOpenFileName(
                 self,
-                "Select Slicer.app (navigate to /Applications and choose Slicer.app)",
+                "Select 3D Slicer",
                 "/Applications",
+                "Applications (*.app)",
             )
             if not path:
                 return
